@@ -5,7 +5,9 @@ A `crypto.Signer` implementation backed by [Google Cloud KMS](https://cloud.goog
 **Features:**
 
 - Implements `crypto.Signer`, so it works directly with Go standard library APIs such as `tls.Certificate` and `x509.CreateCertificate`.
-- Supports all Cloud KMS signing algorithms: RSA (PKCS#1 / PSS), EC (P-256 / P-384 / secp256k1), Ed25519, and post-quantum (ML-DSA / SLH-DSA).
+- Supports Cloud KMS signing algorithms: RSA (PKCS#1 / PSS), EC (P-256 / P-384 / secp256k1), Ed25519, and post-quantum ML-DSA (ML-DSA-44 / 65 / 87, including the external-μ variants) via Go's `crypto/mldsa`.
+- ML-DSA context strings (`*mldsa.Options`) and pre-hashed μ (`crypto.MLDSAMu`) are supported with `*_EXTERNAL_MU` keys.
+- Requires Go 1.27 or later.
 - Automatically detects the algorithm from the key, so callers do not need to specify it.
 
 example:
