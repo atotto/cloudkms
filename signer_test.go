@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"testing"
 
 	kmspb "cloud.google.com/go/kms/apiv1/kmspb"
@@ -20,17 +21,38 @@ type fakeKMSClient struct {
 	algorithm kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorithm
 	// Captures the last AsymmetricSign request for assertion.
 	lastSignReq *kmspb.AsymmetricSignRequest
+	// signFunc, if set, produces the signature instead of a dummy value.
+	signFunc func(req *kmspb.AsymmetricSignRequest) ([]byte, error)
 }
 
-func (f *fakeKMSClient) GetPublicKey(_ context.Context, _ *kmspb.GetPublicKeyRequest, _ ...gax.CallOption) (*kmspb.PublicKey, error) {
+// GetPublicKey mimics KMS: PQC keys require an explicit format, and an
+// explicit format is returned in the public_key field instead of pem.
+func (f *fakeKMSClient) GetPublicKey(_ context.Context, req *kmspb.GetPublicKeyRequest, _ ...gax.CallOption) (*kmspb.PublicKey, error) {
+	if req.PublicKeyFormat == kmspb.PublicKey_PUBLIC_KEY_FORMAT_UNSPECIFIED {
+		if _, ok := mldsaParameters(f.algorithm); ok {
+			return nil, errors.New("public_key_format is required for PQC algorithms")
+		}
+		return &kmspb.PublicKey{
+			Pem:       f.pubKeyPEM,
+			Algorithm: f.algorithm,
+		}, nil
+	}
 	return &kmspb.PublicKey{
-		Pem:       f.pubKeyPEM,
-		Algorithm: f.algorithm,
+		PublicKey:       &kmspb.ChecksummedData{Data: []byte(f.pubKeyPEM)},
+		PublicKeyFormat: req.PublicKeyFormat,
+		Algorithm:       f.algorithm,
 	}, nil
 }
 
 func (f *fakeKMSClient) AsymmetricSign(_ context.Context, req *kmspb.AsymmetricSignRequest, _ ...gax.CallOption) (*kmspb.AsymmetricSignResponse, error) {
 	f.lastSignReq = req
+	if f.signFunc != nil {
+		sig, err := f.signFunc(req)
+		if err != nil {
+			return nil, err
+		}
+		return &kmspb.AsymmetricSignResponse{Signature: sig}, nil
+	}
 	// Return a dummy signature (not cryptographically valid, but sufficient for unit tests).
 	return &kmspb.AsymmetricSignResponse{Signature: []byte("dummy-signature")}, nil
 }
@@ -75,7 +97,12 @@ func TestHashFunc(t *testing.T) {
 		{"RSA_RAW_PKCS1_2048", kmspb.CryptoKeyVersion_RSA_SIGN_RAW_PKCS1_2048, crypto.Hash(0)},
 		{"RSA_RAW_PKCS1_3072", kmspb.CryptoKeyVersion_RSA_SIGN_RAW_PKCS1_3072, crypto.Hash(0)},
 		{"RSA_RAW_PKCS1_4096", kmspb.CryptoKeyVersion_RSA_SIGN_RAW_PKCS1_4096, crypto.Hash(0)},
+		{"PQ_ML_DSA_44", kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44, crypto.Hash(0)},
 		{"PQ_ML_DSA_65", kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65, crypto.Hash(0)},
+		{"PQ_ML_DSA_87", kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87, crypto.Hash(0)},
+		{"PQ_ML_DSA_44_EXTERNAL_MU", kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU, crypto.Hash(0)},
+		{"PQ_ML_DSA_65_EXTERNAL_MU", kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU, crypto.Hash(0)},
+		{"PQ_ML_DSA_87_EXTERNAL_MU", kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU, crypto.Hash(0)},
 		{"PQ_SLH_DSA_SHA2_128S", kmspb.CryptoKeyVersion_PQ_SIGN_SLH_DSA_SHA2_128S, crypto.Hash(0)},
 	}
 
@@ -160,7 +187,6 @@ func TestSign_DataField(t *testing.T) {
 	}{
 		{"EC_ED25519", kmspb.CryptoKeyVersion_EC_SIGN_ED25519},
 		{"RSA_RAW_PKCS1_2048", kmspb.CryptoKeyVersion_RSA_SIGN_RAW_PKCS1_2048},
-		{"PQ_ML_DSA_65", kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65},
 		{"PQ_SLH_DSA_SHA2_128S", kmspb.CryptoKeyVersion_PQ_SIGN_SLH_DSA_SHA2_128S},
 	}
 

@@ -3,8 +3,11 @@ package cloudkms
 import (
 	"context"
 	"crypto"
+	"crypto/mldsa"
+	"crypto/sha3"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -39,20 +42,34 @@ func newSigner(client kmsClient, keyPath string) (*Signer, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	// The format must be set explicitly: KMS rejects GetPublicKey for PQC
+	// algorithms (e.g. ML-DSA) when it is unspecified.
 	pubKeypb, err := client.GetPublicKey(ctx, &kmspb.GetPublicKeyRequest{
-		Name: keyPath,
+		Name:            keyPath,
+		PublicKeyFormat: kmspb.PublicKey_PEM,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to get public key: %w", err)
 	}
 
-	block, _ := pem.Decode([]byte(pubKeypb.Pem))
+	pemBytes := pubKeypb.GetPublicKey().GetData()
+	if len(pemBytes) == 0 {
+		pemBytes = []byte(pubKeypb.GetPem())
+	}
+	block, _ := pem.Decode(pemBytes)
 	if block == nil {
 		return nil, fmt.Errorf("failed to decode PEM block from public key response")
 	}
 	pubKey, err := x509.ParsePKIXPublicKey(block.Bytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse public key: %w", err)
+	}
+
+	if params, ok := mldsaParameters(pubKeypb.Algorithm); ok {
+		pk, ok := pubKey.(*mldsa.PublicKey)
+		if !ok || pk.Parameters() != params {
+			return nil, fmt.Errorf("public key does not match algorithm %s", pubKeypb.Algorithm)
+		}
 	}
 
 	return &Signer{
@@ -75,7 +92,9 @@ const (
 	digestKindSHA256 digestKind = iota
 	digestKindSHA384
 	digestKindSHA512
-	digestKindRaw // no pre-hashing; pass raw data to KMS
+	digestKindRaw        // no pre-hashing; pass raw data to KMS
+	digestKindMLDSA      // ML-DSA; pass raw data to KMS
+	digestKindExternalMu // ML-DSA external-μ; pass μ to KMS
 	digestKindUnknown
 )
 
@@ -99,9 +118,16 @@ func (s *Signer) getDigestKind() digestKind {
 		kmspb.CryptoKeyVersion_RSA_SIGN_RAW_PKCS1_2048,
 		kmspb.CryptoKeyVersion_RSA_SIGN_RAW_PKCS1_3072,
 		kmspb.CryptoKeyVersion_RSA_SIGN_RAW_PKCS1_4096,
-		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65,
 		kmspb.CryptoKeyVersion_PQ_SIGN_SLH_DSA_SHA2_128S:
 		return digestKindRaw
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87:
+		return digestKindMLDSA
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU:
+		return digestKindExternalMu
 	default:
 		return digestKindUnknown
 	}
@@ -115,21 +141,39 @@ func (s *Signer) HashFunc() crypto.Hash {
 		return crypto.SHA384
 	case digestKindSHA512:
 		return crypto.SHA512
-	case digestKindRaw:
+	case digestKindRaw, digestKindMLDSA, digestKindExternalMu:
 		// These algorithms handle hashing internally or use raw data; no pre-hashing required.
+		// crypto.MLDSAMu is not returned for external-μ keys because it has no
+		// hash implementation; Sign computes μ from the raw message instead.
 		return crypto.Hash(0)
 	default:
 		return 0
 	}
 }
 
+// Sign signs digest with the KMS key.
+//
+// For ML-DSA keys, digest is the raw message and opts follows the same
+// conventions as [mldsa.PrivateKey.Sign]: opts may be nil, an
+// [*mldsa.Options], or a [crypto.SignerOpts] whose HashFunc returns
+// [crypto.MLDSAMu] to pass a pre-hashed μ. Context strings and pre-hashed μ
+// are supported only by the *_EXTERNAL_MU algorithms.
 func (s *Signer) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) (signature []byte, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.signTimeout)
 	defer cancel()
 
 	var req *kmspb.AsymmetricSignRequest
 
-	switch s.getDigestKind() {
+	kind := s.getDigestKind()
+	if kind == digestKindMLDSA || kind == digestKindExternalMu {
+		if opts != nil {
+			if h := opts.HashFunc(); h != 0 && h != crypto.MLDSAMu {
+				return nil, fmt.Errorf("unsupported hash for ML-DSA: %v", h)
+			}
+		}
+	}
+
+	switch kind {
 	case digestKindSHA256:
 		req = &kmspb.AsymmetricSignRequest{
 			Name:   s.keyPath,
@@ -150,6 +194,39 @@ func (s *Signer) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) (si
 			Name: s.keyPath,
 			Data: digest,
 		}
+	case digestKindMLDSA:
+		// AsymmetricSignRequest has no context field, so a context cannot
+		// be honored without an external-μ key.
+		if isMLDSAMu(opts) {
+			return nil, errors.New("pre-hashed μ requires an *_EXTERNAL_MU key")
+		}
+		if mldsaContext(opts) != "" {
+			return nil, errors.New("ML-DSA context requires an *_EXTERNAL_MU key")
+		}
+		req = &kmspb.AsymmetricSignRequest{
+			Name: s.keyPath,
+			Data: digest,
+		}
+	case digestKindExternalMu:
+		mu := digest
+		if isMLDSAMu(opts) {
+			if len(mu) != 64 {
+				return nil, fmt.Errorf("pre-hashed μ must be 64 bytes, got %d", len(mu))
+			}
+		} else {
+			pk, ok := s.pubKey.(*mldsa.PublicKey)
+			if !ok {
+				return nil, fmt.Errorf("unexpected public key type %T", s.pubKey)
+			}
+			mu, err = computeMu(pk, digest, mldsaContext(opts))
+			if err != nil {
+				return nil, err
+			}
+		}
+		req = &kmspb.AsymmetricSignRequest{
+			Name:   s.keyPath,
+			Digest: &kmspb.Digest{Digest: &kmspb.Digest_ExternalMu{ExternalMu: mu}},
+		}
 	default:
 		return nil, fmt.Errorf("not implemented yet: %s", s.algorithm.String())
 	}
@@ -160,4 +237,49 @@ func (s *Signer) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) (si
 	}
 
 	return res.GetSignature(), nil
+}
+
+func mldsaParameters(alg kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorithm) (mldsa.Parameters, bool) {
+	switch alg {
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_44_EXTERNAL_MU:
+		return mldsa.MLDSA44(), true
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_65_EXTERNAL_MU:
+		return mldsa.MLDSA65(), true
+	case kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87,
+		kmspb.CryptoKeyVersion_PQ_SIGN_ML_DSA_87_EXTERNAL_MU:
+		return mldsa.MLDSA87(), true
+	default:
+		return mldsa.Parameters{}, false
+	}
+}
+
+func isMLDSAMu(opts crypto.SignerOpts) bool {
+	return opts != nil && opts.HashFunc() == crypto.MLDSAMu
+}
+
+func mldsaContext(opts crypto.SignerOpts) string {
+	if o, ok := opts.(*mldsa.Options); ok && o != nil {
+		return o.Context
+	}
+	return ""
+}
+
+// computeMu computes the ML-DSA message representative μ as defined in
+// FIPS 204, Algorithm 2 and Algorithm 7, line 6.
+func computeMu(pk *mldsa.PublicKey, msg []byte, context string) ([]byte, error) {
+	if len(context) > 255 {
+		return nil, errors.New("ML-DSA context too long")
+	}
+	tr := sha3.SumSHAKE256(pk.Bytes(), 64)
+
+	h := sha3.NewSHAKE256()
+	h.Write(tr)
+	h.Write([]byte{0, byte(len(context))})
+	h.Write([]byte(context))
+	h.Write(msg)
+	mu := make([]byte, 64)
+	h.Read(mu)
+	return mu, nil
 }
